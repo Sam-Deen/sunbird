@@ -240,6 +240,9 @@ pub struct MessageBody {
 /// taken off the second, or a copy of it reloaded from the stack.
 pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    const HEAD: usize = 0x60;
+   // Windows 2.0.102170 checks an optional attachment before loading the
+   // message id. The id now lies beyond the original head window.
+   const ID_HEAD: usize = 0x100;
    const BLOCK: usize = 0x100;
    const COLORS: Range<u64> = 0x80..0x400;
    let (message, config) = (
@@ -275,23 +278,27 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
       },
       None => (func.start, &flat[..], message, &flat[..], config),
    };
-   let head = &message_steps[..message_steps.len().min(HEAD)];
-
-   let mut fields = Vec::new();
-   flow::follow(ix.isa, &without_restores(ix.isa, head), message, |step, holds| {
-      if let Op::Load {
-         base,
-         offset,
-         size: 8,
-         ..
-      } = step.op
-         && holds(base)
-         && (0x100..0x800).contains(&offset)
-      {
-         fields.push(offset);
-      }
-   });
-   let message_id = body_id(ix, &flat, &fields)?;
+   let fields_in = |limit| {
+      let head = &message_steps[..message_steps.len().min(limit)];
+      let mut fields = Vec::new();
+      flow::follow(ix.isa, &without_restores(ix.isa, head), message, |step, holds| {
+         if let Op::Load {
+            base,
+            offset,
+            size: 8,
+            ..
+         } = step.op
+            && holds(base)
+            && (0x100..0x800).contains(&offset)
+         {
+            fields.push(offset);
+         }
+      });
+      fields
+   };
+   let fields = fields_in(HEAD);
+   let extended = fields_in(ID_HEAD);
+   let message_id = body_id(ix, &flat, &fields, &extended)?;
 
    let mut row_colors = None;
    // arm64 101056 steps a copy of the config with `ldr x8, [x11, #0xc0]!` and
@@ -333,7 +340,12 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
 /// Newer builders read an optional attachment before the id. Prefer the
 /// field also addressed when formatting the edited marker, either as a
 /// displacement or an immediate added to the saved message pointer.
-fn body_id(ix: &Index<'_>, steps: &[Step], fields: &[isize]) -> Found<usize> {
+fn body_id(
+   ix: &Index<'_>,
+   steps: &[Step],
+   fields: &[isize],
+   extended: &[isize],
+) -> Found<usize> {
    let templates = ix.text(b"\x0fmessage-edited-");
    let mut named = Vec::new();
    for (at, step) in steps.iter().enumerate() {
@@ -344,16 +356,25 @@ fn body_id(ix: &Index<'_>, steps: &[Step], fields: &[isize]) -> Found<usize> {
                Op::Imm { value, .. } => isize::try_from(value).unwrap_or_default(),
                _ => continue,
             };
-            if fields.contains(&offset) {
+            if extended.contains(&offset) {
                named.push(offset);
             }
          }
       }
    }
-   let offset = match fields {
-      [] => return Err("message body id load not found".to_owned()),
-      [first, ..] if named.is_empty() => *first,
-      _ => crate::only(named, "message body id field")?,
+   // Keep an earlier, positively identified field on older builds.
+   let early_named = named
+      .iter()
+      .copied()
+      .filter(|offset| fields.contains(offset))
+      .collect::<Vec<_>>();
+   let offset = if !early_named.is_empty() {
+      crate::only(early_named, "message body id field")?
+   } else if !named.is_empty() {
+      // On newer builds the edited marker identifies a later id load.
+      crate::only(named, "message body id field")?
+   } else {
+      *fields.first().ok_or("message body id load not found")?
    };
    usize::try_from(offset).map_err(|err| err.to_string())
 }
